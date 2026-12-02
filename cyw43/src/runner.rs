@@ -112,7 +112,7 @@ pub struct Runner<'a, BUS: Bus, CHIP: Chip> {
     events: &'a Events,
 
     secure_network: &'a AtomicBool,
-    join_ok: bool,
+    link_ok: bool,
     key_exchange_ok: bool,
     auth_ok: bool,
 
@@ -153,7 +153,7 @@ impl<'a, BUS: Bus, CHIP: Chip> Runner<'a, BUS, CHIP> {
             allmulti: false,
             events,
             secure_network,
-            join_ok: false,
+            link_ok: false,
             key_exchange_ok: false,
             auth_ok: false,
             #[cfg(feature = "firmware-logs")]
@@ -1256,7 +1256,7 @@ impl<'a, BUS: Bus, CHIP: Chip> Runner<'a, BUS, CHIP> {
                     | (Event::DISASSOC_IND, ..)
                     | (Event::AUTH, EStatus::FAIL, _, 16, 3) => {
                         self.auth_ok = false;
-                        self.join_ok = false;
+                        self.link_ok = false;
                         self.key_exchange_ok = false;
                         true
                     }
@@ -1268,9 +1268,9 @@ impl<'a, BUS: Bus, CHIP: Chip> Runner<'a, BUS, CHIP> {
                         debug!("auth_ok flag: {}", self.auth_ok as u8);
                         false
                     }
-                    // Successfully joined the network. Open or WPA3 networks are now fully connected - WPA1/2 networks additionally require a successful key exchange.
-                    (Event::JOIN, EStatus::SUCCESS, ..) => {
-                        self.join_ok = true;
+                    // Link established. Open networks are now fully connected - secure networks additionally require a successful key exchange.
+                    (Event::LINK, EStatus::SUCCESS, 1, ..) => {
+                        self.link_ok = true;
                         true
                     }
 
@@ -1299,7 +1299,7 @@ impl<'a, BUS: Bus, CHIP: Chip> Runner<'a, BUS, CHIP> {
 
                 if update_link_status {
                     let secure_network = self.secure_network.load(Relaxed);
-                    let link_state = if self.join_ok && (!secure_network || self.key_exchange_ok) {
+                    let link_state = if self.link_ok && (!secure_network || self.key_exchange_ok) {
                         LinkState::Up
                     } else {
                         LinkState::Down
@@ -1309,7 +1309,7 @@ impl<'a, BUS: Bus, CHIP: Chip> Runner<'a, BUS, CHIP> {
 
                     debug!(
                         "link_ok: {}, secure_network: {}, auth_ok: {}, password_ok: {}, link_state {}",
-                        self.join_ok as u8,
+                        self.link_ok as u8,
                         secure_network as u8,
                         self.auth_ok as u8,
                         self.key_exchange_ok as u8,
