@@ -7,7 +7,7 @@ use std::{env, fs};
 
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
-use stm32_metapac::metadata::ir::BitOffset;
+use stm32_metapac::metadata::ir::{BitOffset, BlockItemInner};
 use stm32_metapac::metadata::{
     ALL_CHIPS, ALL_PERIPHERAL_VERSIONS, METADATA, MemoryRegion, MemoryRegionKind, Peripheral, PeripheralRccKernelClock,
     PeripheralRccMux, PeripheralRccRegister, PeripheralRegisters, PowerModeKind, TempCalibration,
@@ -202,6 +202,13 @@ fn main() {
     // Generate one singleton per pin
     for p in METADATA.pins {
         singletons.push(p.name.to_string());
+    }
+
+    // Whether the RTC has a bus clock enable bit in RCC. Many older families (F0/F2/F3/F4/L0/L1)
+    // only gate the RTC through BDCR.RTCEN.
+    cfgs.declare("rtc_rcc_enable");
+    if METADATA.peripherals.iter().any(|p| p.name == "RTC" && p.rcc.is_some()) {
+        cfgs.enable("rtc_rcc_enable");
     }
 
     cfgs.declare("backup_sram");
@@ -487,14 +494,6 @@ fn main() {
             });
         }
 
-        if regs.kind == "lptim" && regs.version == "n6" {
-            panic!(
-                "{time_driver_singleton} does not support use as a time driver on this chip yet: N6's LPTIM \
-                 register layout (split isr_output/dier_output/icr_output registers) and RCC clock-mux \
-                 selection are not yet implemented for the time driver. Select a TIM-based time driver \
-                 (e.g. time-driver-any) instead."
-            );
-        }
         let irqs: BTreeSet<_> = p
             .interrupts
             .iter()
@@ -869,13 +868,6 @@ fn main() {
     }
     if chip_name.starts_with("stm32wb") && !chip_name.starts_with("stm32wba") {
         clock_gen.chained_muxes.insert(
-            "CLK48",
-            &PeripheralRccRegister {
-                register: "CCIPR",
-                field: "CLK48SEL",
-            },
-        );
-        clock_gen.chained_muxes.insert(
             "RFWKP",
             &PeripheralRccRegister {
                 register: "CSR",
@@ -883,22 +875,26 @@ fn main() {
             },
         );
     }
-    if chip_name.starts_with("stm32f7") {
+    // The 48 MHz clock (CLK48) is itself a mux on many families. Find the register holding
+    // CLK48SEL so that muxes with a CLK48 input (SDMMC, RNG, USB...) can follow it.
+    if let Some(register) = rcc_block.items.iter().find_map(|item| {
+        let BlockItemInner::Register(reg) = &item.inner else {
+            return None;
+        };
+        let fieldset = reg.fieldset?;
+        let fieldset = rcc_registers.ir.fieldsets.iter().find(|f| f.name == fieldset)?;
+        fieldset
+            .fields
+            .iter()
+            .any(|f| f.name == "clk48sel")
+            .then_some(item.name)
+    }) {
         clock_gen.chained_muxes.insert(
             "CLK48",
-            &PeripheralRccRegister {
-                register: "DCKCFGR2",
+            Box::leak(Box::new(PeripheralRccRegister {
+                register,
                 field: "CLK48SEL",
-            },
-        );
-    }
-    if chip_name.starts_with("stm32f4") && !chip_name.starts_with("stm32f410") {
-        clock_gen.chained_muxes.insert(
-            "CLK48",
-            &PeripheralRccRegister {
-                register: "DCKCFGR",
-                field: "CLK48SEL",
-            },
+            })),
         );
     }
 
@@ -1858,18 +1854,18 @@ fn main() {
             ("timer", "BKIN2_COMP2"),
             quote!(crate::timer::BreakInputComparator2Pin<BkIn2>),
         ),
-        (("hrtim", "CHA1"), quote!(crate::hrtim::HRTimerPin<ChA>)),
-        (("hrtim", "CHA2"), quote!(crate::hrtim::HRTimerComplementaryPin<ChA>)),
-        (("hrtim", "CHB1"), quote!(crate::hrtim::HRTimerPin<ChB>)),
-        (("hrtim", "CHB2"), quote!(crate::hrtim::HRTimerComplementaryPin<ChB>)),
-        (("hrtim", "CHC1"), quote!(crate::hrtim::HRTimerPin<ChC>)),
-        (("hrtim", "CHC2"), quote!(crate::hrtim::HRTimerComplementaryPin<ChC>)),
-        (("hrtim", "CHD1"), quote!(crate::hrtim::HRTimerPin<ChD>)),
-        (("hrtim", "CHD2"), quote!(crate::hrtim::HRTimerComplementaryPin<ChD>)),
-        (("hrtim", "CHE1"), quote!(crate::hrtim::HRTimerPin<ChE>)),
-        (("hrtim", "CHE2"), quote!(crate::hrtim::HRTimerComplementaryPin<ChE>)),
-        (("hrtim", "CHF1"), quote!(crate::hrtim::HRTimerPin<ChF>)),
-        (("hrtim", "CHF2"), quote!(crate::hrtim::HRTimerComplementaryPin<ChF>)),
+        (("hrtim", "CHA1"), quote!(crate::hrtim::Out1Pin<TimA>)),
+        (("hrtim", "CHA2"), quote!(crate::hrtim::Out2Pin<TimA>)),
+        (("hrtim", "CHB1"), quote!(crate::hrtim::Out1Pin<TimB>)),
+        (("hrtim", "CHB2"), quote!(crate::hrtim::Out2Pin<TimB>)),
+        (("hrtim", "CHC1"), quote!(crate::hrtim::Out1Pin<TimC>)),
+        (("hrtim", "CHC2"), quote!(crate::hrtim::Out2Pin<TimC>)),
+        (("hrtim", "CHD1"), quote!(crate::hrtim::Out1Pin<TimD>)),
+        (("hrtim", "CHD2"), quote!(crate::hrtim::Out2Pin<TimD>)),
+        (("hrtim", "CHE1"), quote!(crate::hrtim::Out1Pin<TimE>)),
+        (("hrtim", "CHE2"), quote!(crate::hrtim::Out2Pin<TimE>)),
+        (("hrtim", "CHF1"), quote!(crate::hrtim::Out1Pin<TimF>)),
+        (("hrtim", "CHF2"), quote!(crate::hrtim::Out2Pin<TimF>)),
         (("lptim", "CH1"), quote!(crate::lptim::Channel1Pin)),
         (("lptim", "CH2"), quote!(crate::lptim::Channel2Pin)),
         (("lptim", "OUT"), quote!(crate::lptim::OutputPin)),
@@ -2267,7 +2263,8 @@ fn main() {
         let mut adc_pairs: BTreeMap<u8, (Option<Ident>, Option<Ident>)> = BTreeMap::new();
         let mut seen_lcd_seg_pins = HashSet::new();
 
-        if matches!(regs.kind, "hash") && chip_name.starts_with("stm32c5") {
+        let stm32h5ef = chip_name.starts_with("stm32h5e") || chip_name.starts_with("stm32h5ef");
+        if stm32h5ef && (regs.kind == "adf" || regs.kind == "usb" || regs.kind == "otg") {
             continue;
         }
 
@@ -2328,7 +2325,7 @@ fn main() {
                 }
 
                 // OCTOSPIM is special
-                if p.name == "OCTOSPIM" {
+                if p.name == "OCTOSPIM" && !(chip_name.starts_with("stm32h5e") || chip_name.starts_with("stm32h5f")) {
                     // Some chips have OCTOSPIM but not OCTOSPI2.
                     if METADATA.peripherals.iter().any(|p| p.name == "OCTOSPI2") {
                         peri = format_ident!("{}", "OCTOSPI2");
@@ -2686,7 +2683,8 @@ fn main() {
 
     let mut has_dfsdm_adc = false;
     for (p, regs) in &peripheral_list {
-        if matches!(regs.kind, "hash") && chip_name.starts_with("stm32c5") {
+        let stm32h5ef = chip_name.starts_with("stm32h5e") || chip_name.starts_with("stm32h5ef");
+        if stm32h5ef && regs.kind == "adf" {
             continue;
         }
 
@@ -2846,7 +2844,7 @@ fn main() {
     }) {
         for e in psc_enums.iter() {
             fn is_adc_name(e: &str) -> bool {
-                matches!(e, "Presc" | "Adc4Presc" | "Adcpre")
+                matches!(e, "Presc" | "Adcpre")
             }
 
             fn is_rcc_name(e: &str) -> bool {
@@ -2870,7 +2868,7 @@ fn main() {
                         return Ok(f.simplify());
                     }
                 }
-                if n.contains("Disabled") {
+                if n == "Disable" || n.contains("Disabled") {
                     return Ok(Frac { num: 1, denom: 0 });
                 }
                 Err(())
@@ -3392,6 +3390,12 @@ fn main() {
     let mut ringbuffer_statics = TokenStream::new();
     let mut ringbuffer_arms = TokenStream::new();
 
+    // Memory regions that hold the descriptor tables of DMA controllers whose
+    // access is restricted (stm32-data `dma_memory_regions`), so that
+    // `gen_memory_x` can emit the matching linker region and section.
+    let mut dma_table_regions: BTreeSet<&str> = BTreeSet::new();
+    let default_ram = get_memory_range(memory, MemoryRegionKind::Ram);
+
     for ch in METADATA.dma_channels.iter() {
         let dma_peri = peripheral_map.get(ch.dma).unwrap().0;
         let bi = dma_peri.registers.as_ref().unwrap();
@@ -3399,7 +3403,34 @@ fn main() {
             let ch_name = format_ident!("{}", ch.name);
             let static_name = format_ident!("_RINGBUFFER_TABLE_{}", ch.name);
 
+            // A controller with restricted memory access must find its
+            // descriptor in a region it can reach: LPDMA1 on U5 can only
+            // access SRAM4, for instance, so a table in the default RAM
+            // layout would hard fault. Put the table in the first allowed
+            // region that the default RAM layout does not already cover;
+            // `gen_memory_x` emits the section rule that places it there.
+            let section = dma_peri
+                .dma_memory_regions
+                .and_then(|regions| {
+                    regions.iter().copied().find(|region| {
+                        memory.iter().any(|m| {
+                            m.name == *region
+                                && m.kind == MemoryRegionKind::Ram
+                                && !(m.address >= default_ram.0 && m.address + m.size <= default_ram.0 + default_ram.1)
+                        })
+                    })
+                })
+                .map(|region| {
+                    dma_table_regions.insert(region);
+                    format!(".{}", region.to_ascii_lowercase())
+                });
+
+            let section_attr = section.map_or_else(TokenStream::new, |section| {
+                quote! { #[unsafe(link_section = #section)] }
+            });
+
             ringbuffer_statics.extend(quote! {
+                #section_attr
                 static #static_name: crate::dma::RingbufferTableSlot = crate::dma::RingbufferTableSlot::new();
             });
 
@@ -3672,6 +3703,10 @@ fn main() {
             }
         }
 
+        if chip_name.starts_with("stm32h5e") || chip_name.starts_with("stm32h5f") {
+            cfgs.push("stm32h5ef".to_owned());
+        }
+
         cfgs
     }
 
@@ -3684,8 +3719,23 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dfsdm/codegen.rs");
 
     if cfg!(feature = "memory-x") {
-        gen_memory_x(memory, out_dir);
+        gen_memory_x(memory, out_dir, &dma_table_regions);
         println!("cargo:rustc-link-search={}", out_dir.display());
+    } else {
+        // Without `memory-x` the linker script is the user's to write: spell
+        // out what their `memory.x` needs for restricted DMA controllers to
+        // find their descriptor tables.
+        for region in &dma_table_regions {
+            let m = memory.iter().find(|m| m.name == *region).unwrap();
+            let section = format!(".{}", region.to_ascii_lowercase());
+            println!(
+                "cargo:warning=embassy-stm32: DMA descriptor tables must be placed in {region} (0x{:08x}..0x{:08x}), but the `memory-x` feature is off; add to memory.x: `{region} : ORIGIN = 0x{:08x}, LENGTH = {}K` in MEMORY and `SECTIONS {{ {section} (NOLOAD) : {{ *({section}) *({section}.*) }} > {region} }}`",
+                m.address,
+                m.address + m.size,
+                m.address,
+                m.size / 1024,
+            );
+        }
     }
 }
 
@@ -3773,7 +3823,7 @@ fn rustfmt(path: impl AsRef<Path>) {
     }
 }
 
-fn gen_memory_x(memory: &[MemoryRegion], out_dir: &Path) {
+fn gen_memory_x(memory: &[MemoryRegion], out_dir: &Path, dma_table_regions: &BTreeSet<&str>) {
     let mut memory_x = String::new();
 
     let flash = get_memory_range(memory, MemoryRegionKind::Flash);
@@ -3796,7 +3846,41 @@ fn gen_memory_x(memory: &[MemoryRegion], out_dir: &Path) {
         ram.2
     )
     .unwrap();
-    write!(memory_x, "}}").unwrap();
+
+    // Regions that hold the descriptor tables of DMA controllers whose access
+    // is restricted (stm32-data `dma_memory_regions`), e.g. SRAM4 for U5
+    // LPDMA1. They sit outside the default RAM layout, so they need a memory
+    // region of their own here.
+    for region in dma_table_regions {
+        let m = memory.iter().find(|m| m.name == *region).unwrap();
+        writeln!(
+            memory_x,
+            "    {:<7} : ORIGIN = 0x{:08x}, LENGTH = {:>4}K /* {} */",
+            m.name,
+            m.address,
+            m.size / 1024,
+            m.name
+        )
+        .unwrap();
+    }
+    write!(memory_x, "}}\n").unwrap();
+
+    // Sections collecting those descriptor tables (and anything else the user
+    // links there) in the regions above. NOLOAD: the tables are `MaybeUninit`
+    // and written before the DMA controller reads them.
+    if !dma_table_regions.is_empty() {
+        write!(memory_x, "\nSECTIONS\n{{\n").unwrap();
+        for region in dma_table_regions {
+            let section = format!(".{}", region.to_ascii_lowercase());
+            writeln!(memory_x, "    {section} (NOLOAD) : {{").unwrap();
+            write!(
+                memory_x,
+                "        *({section})\n        *({section}.*)\n    }} > {region}\n"
+            )
+            .unwrap();
+        }
+        write!(memory_x, "}}").unwrap();
+    }
 
     std::fs::write(out_dir.join("memory.x"), memory_x.as_bytes()).unwrap();
 }

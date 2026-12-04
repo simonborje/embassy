@@ -262,6 +262,7 @@ impl<'d, T: Instance> Driver<'d, T, ()> {
             tx_fifo_count: T::state().endpoint_count() as u8,
             extra_rx_fifo_words: RX_FIFO_EXTRA_SIZE_WORDS,
             phy_type,
+            hclk_gating: true,
             calculate_trdt_fn: calculate_trdt::<T>,
         };
 
@@ -570,12 +571,12 @@ impl<'d, T: Instance, V: VbusDetect> Bus<'d, T, V> {
         let phy_type = self.inner.phy_type();
         let _ulpien = !phy_type.internal();
 
-        #[cfg(any(stm32f2, stm32f4, stm32f7))]
+        #[cfg(any(stm32f2, rcc_f4_f407, rcc_f4_f429, rcc_f4_f446, stm32f7))]
         if T::HIGH_SPEED {
             critical_section::with(|_| {
                 let rcc = crate::pac::RCC;
-                rcc.ahb1enr().modify(|w| w.set_usb_otg_hsulpien(_ulpien));
-                rcc.ahb1lpenr().modify(|w| w.set_usb_otg_hsulpilpen(_ulpien));
+                rcc.ahb1enr().modify(|w| w.set_usb_otg_hs_ulpien(_ulpien));
+                rcc.ahb1lpenr().modify(|w| w.set_usb_otg_hs_ulpilpen(_ulpien));
             });
         }
 
@@ -585,7 +586,10 @@ impl<'d, T: Instance, V: VbusDetect> Bus<'d, T, V> {
             if T::HIGH_SPEED {
                 rcc.ahb1enr().modify(|w| w.set_usb_otg_hs_ulpien(_ulpien));
                 rcc.ahb1lpenr().modify(|w| w.set_usb_otg_hs_ulpilpen(_ulpien));
-            } else {
+            }
+            // Only the RM0399/RM0433 parts have the second (full-speed) OTG.
+            #[cfg(any(rcc_h7, rcc_h7rm0433))]
+            if !T::HIGH_SPEED {
                 rcc.ahb1enr().modify(|w| w.set_usb_otg_fs_ulpien(_ulpien));
                 rcc.ahb1lpenr().modify(|w| w.set_usb_otg_fs_ulpilpen(_ulpien));
             }
@@ -783,39 +787,6 @@ pub(super) fn fsel_from_freq(freq: crate::time::Hertz) -> crate::pac::usbphyc::v
     }
 }
 
-/// `SYSCFG_OTGHSPHYTUNER2.COMPDISTUNE`: OTG_HS PHY disconnect threshold.
-///
-/// The PAC exposes this as a raw 3-bit value because ST's SVD does not enumerate it, and only
-/// two of the codes are defined (RM0456 §15.3.13, RM0515 §15.3.13). The HAL names them
-/// `SYSCFG_OTG_HS_PHY_DISCONNECT_5_9PERCENT` and `SYSCFG_OTG_HS_PHY_DISCONNECT_0PERCENT`.
-/// `ZeroPercent` is never written, but it is named so the encoding stays visible.
-#[cfg(any(all(stm32u5, peri_usb_otg_hs), all(stm32wba, peri_usb_otg_hs)))]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u8)]
-#[allow(dead_code)]
-enum Compdistune {
-    /// +5.9%, the value ST recommends.
-    Plus5_9Percent = 0b010,
-    /// 0%, the reset value on U59x/5Ax and WBA.
-    ZeroPercent = 0b001,
-}
-
-/// `SYSCFG_OTGHSPHYTUNER2.SQRXTUNE`: OTG_HS PHY squelch threshold.
-///
-/// Only two of the codes are defined (RM0456 §15.3.13, RM0515 §15.3.13); the HAL names them
-/// `SYSCFG_OTG_HS_PHY_SQUELCH_15PERCENT` and `SYSCFG_OTG_HS_PHY_SQUELCH_0PERCENT`. See
-/// [`Compdistune`] for why the reset value is named even though it is never written.
-#[cfg(any(all(stm32u5, peri_usb_otg_hs), all(stm32wba, peri_usb_otg_hs)))]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u8)]
-#[allow(dead_code)]
-enum Sqrxtune {
-    /// +15%, the value ST recommends.
-    Plus15Percent = 0b000,
-    /// 0%, the reset value on U59x/5Ax, U5Fx/5Gx and WBA.
-    ZeroPercent = 0b011,
-}
-
 /// Enable the OTG_HS PHY, with the disconnect and squelch thresholds ST recommends.
 ///
 /// The core's own clock is not touched here: `common_init` enables and resets the instance
@@ -836,8 +807,8 @@ fn otghs_phy_enable() {
     });
 
     crate::pac::SYSCFG.otghsphytuner2().modify(|w| {
-        w.set_compdistune(Compdistune::Plus5_9Percent as u8);
-        w.set_sqrxtune(Sqrxtune::Plus15Percent as u8);
+        w.set_compdistune(crate::pac::syscfg::vals::Compdistune::Plus5_9percent);
+        w.set_sqrxtune(crate::pac::syscfg::vals::Sqrxtune::Plus15percent);
     });
 
     crate::pac::SYSCFG.otghsphycr().modify(|w| {
@@ -889,6 +860,8 @@ foreach_interrupt!(
                     stm32f439,
                 ) => {
                     const ENDPOINT_COUNT: usize = 4;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 8;
                 }
                 any(
                     stm32f412,
@@ -904,12 +877,18 @@ foreach_interrupt!(
                     stm32h7rs,
                 ) => {
                     const ENDPOINT_COUNT: usize = 6;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 12;
                 }
                 stm32g0x1 => {
                     const ENDPOINT_COUNT: usize = 8;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 8;
                 }
                 stm32h7 => {
                     const ENDPOINT_COUNT: usize = 9;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 16;
                 }
                 _ => {
                     compile_error!("USB_OTG_FS peripheral is not supported by this chip.");
@@ -993,6 +972,8 @@ foreach_interrupt!(
                     stm32f439,
                 ) => {
                     const ENDPOINT_COUNT: usize = 6;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 12;
                 }
                 any(
                     stm32f446,
@@ -1002,9 +983,13 @@ foreach_interrupt!(
                     stm32h7, stm32h7rs,
                 ) => {
                     const ENDPOINT_COUNT: usize = 9;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 16;
                 }
                 any(stm32u5, stm32wba) => {
                     const ENDPOINT_COUNT: usize = 9;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 16;
                 }
                 _ => {
                     compile_error!("USB_OTG_HS peripheral is not supported by this chip.");
@@ -1114,7 +1099,7 @@ foreach_interrupt!(
                 // On silicon, USBPHYC_CR is only reachable with the OTG1 core clocked
                 // and with the USBPHYC block itself out of reset: touching it with
                 // OTG1EN off, or with bit 23 of AHB5RSTR held, stalls the bus and drops
-                // the debug port until a power cycle. Bit 23 is SYSCFGOTGHSPHY1RST in the
+                // the debug port until a power cycle. Bit 23 is OTG1PHYCTLRST in the
                 // PAC and OTG1PHYCTLRST in ST's HAL: it resets the USBPHYC registers,
                 // while OTGPHY1RST resets the PHY, which is what has to stay under reset
                 // while it is programmed (RM0486 Rev 4, §74.4.4, p. 3928).
@@ -1127,11 +1112,11 @@ foreach_interrupt!(
                     w.set_otgphy1ens(true);
                 });
                 rcc.ahb5rstsr().write(|w| {
-                    w.set_syscfgotghsphy1rsts(true);
+                    w.set_otg1phyctlrsts(true);
                     w.set_otg1rsts(true);
                     w.set_otgphy1rsts(true);
                 });
-                rcc.ahb5rstcr().write(|w| w.set_syscfgotghsphy1rstc(true));
+                rcc.ahb5rstcr().write(|w| w.set_otg1phyctlrstc(true));
                 // "Required few clock cycles before accessing USB PHY Controller
                 // Registers" (ST's example waits 1 ms).
                 crate::wait::block_for_us(1000);
@@ -1199,11 +1184,11 @@ foreach_interrupt!(
                     w.set_otgphy2ens(true);
                 });
                 rcc.ahb5rstsr().write(|w| {
-                    w.set_syscfgotghsphy2rsts(true);
+                    w.set_otg2phyctlrsts(true);
                     w.set_otg2rsts(true);
                     w.set_otgphy2rsts(true);
                 });
-                rcc.ahb5rstcr().write(|w| w.set_syscfgotghsphy2rstc(true));
+                rcc.ahb5rstcr().write(|w| w.set_otg2phyctlrstc(true));
                 crate::wait::block_for_us(1000);
                 crate::pac::OTG2PHYCTL.cr().modify(|w| w.set_fsel(fsel));
                 rcc.ahb5rstcr().write(|w| w.set_otgphy2rstc(true));
@@ -1244,7 +1229,7 @@ mod host_impl {
                     use embassy_usb_synopsys_otg::host::HostStateStorage;
                     use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
-                    const CH_COUNT:usize = crate::peripherals::USB_OTG_FS::ENDPOINT_COUNT;
+                    const CH_COUNT: usize = crate::peripherals::USB_OTG_FS::HOST_CHANNEL_COUNT;
                     static STATE: HostStateStorage<CH_COUNT> = HostStateStorage::new(CriticalSectionRawMutex::new());
                     STATE.as_host_state()
                 }
@@ -1256,7 +1241,7 @@ mod host_impl {
                     use embassy_usb_synopsys_otg::host::HostStateStorage;
                     use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
-                    const CH_COUNT:usize = crate::peripherals::USB_OTG_HS::ENDPOINT_COUNT;
+                    const CH_COUNT: usize = crate::peripherals::USB_OTG_HS::HOST_CHANNEL_COUNT;
                     static STATE: HostStateStorage<CH_COUNT> = HostStateStorage::new(CriticalSectionRawMutex::new());
                     STATE.as_host_state()
                 }
@@ -1306,12 +1291,12 @@ mod host_impl {
             // The ULPI clock has to be disabled for an internal PHY.
             // Left enabled, the OTG_HS core waits on an absent external ULPI PHY
             // and never enters host mode, so no downstream device is ever detected.
-            #[cfg(any(stm32f2, stm32f4, stm32f7))]
+            #[cfg(any(stm32f2, rcc_f4_f407, rcc_f4_f429, rcc_f4_f446, stm32f7))]
             if T::HIGH_SPEED {
                 critical_section::with(|_| {
                     let rcc = crate::pac::RCC;
-                    rcc.ahb1enr().modify(|w| w.set_usb_otg_hsulpien(false));
-                    rcc.ahb1lpenr().modify(|w| w.set_usb_otg_hsulpilpen(false));
+                    rcc.ahb1enr().modify(|w| w.set_usb_otg_hs_ulpien(false));
+                    rcc.ahb1lpenr().modify(|w| w.set_usb_otg_hs_ulpilpen(false));
                 });
             }
 
@@ -1321,7 +1306,10 @@ mod host_impl {
                 if T::HIGH_SPEED {
                     rcc.ahb1enr().modify(|w| w.set_usb_otg_hs_ulpien(false));
                     rcc.ahb1lpenr().modify(|w| w.set_usb_otg_hs_ulpilpen(false));
-                } else {
+                }
+                // Only the RM0399/RM0433 parts have the second (full-speed) OTG.
+                #[cfg(any(rcc_h7, rcc_h7rm0433))]
+                if !T::HIGH_SPEED {
                     rcc.ahb1enr().modify(|w| w.set_usb_otg_fs_ulpien(false));
                     rcc.ahb1lpenr().modify(|w| w.set_usb_otg_fs_ulpilpen(false));
                 }
